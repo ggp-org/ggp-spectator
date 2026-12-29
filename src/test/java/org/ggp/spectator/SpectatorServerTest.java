@@ -218,6 +218,43 @@ class SpectatorServerTest {
         assertEquals(404, get("/cron/cleanup").statusCode());
     }
 
+    @Test
+    void acceptsLegacyA0AndModernA1SignedMatchesAndRejectsTamperedA1() throws Exception {
+        long now = System.currentTimeMillis();
+        var kp = org.ggp.base.util.crypto.BaseCryptography.generateKeys();
+
+        JSONObject a0 = new JSONObject()
+            .put("matchId", "ttt_signed_a0")
+            .put("startTime", now - 5000)
+            .put("randomToken", "token-a0-1234567890")
+            .put("startClock", 10)
+            .put("playClock", 5)
+            .put("gameMetaURL", "https://games.ggp.org/base/games/ticTacToe/v0/")
+            .put("states", new JSONArray().put("( ( cell 1 1 b ) ( control x ) )"))
+            .put("moves", new JSONArray())
+            .put("stateTimes", new JSONArray().put(now - 4000));
+        org.ggp.base.util.crypto.SignableJSON.signJSON(a0, kp.thePublicKey, kp.thePrivateKey);
+        assertEquals(200, postForm("auth-a0", a0.toString()).statusCode());
+
+        JSONObject a1 = new JSONObject()
+            .put("matchId", "ttt_signed_a1")
+            .put("startTime", now - 5000)
+            .put("randomToken", "token-a1-1234567890")
+            .put("startClock", 10)
+            .put("playClock", 5)
+            .put("gameMetaURL", "https://games.ggp.org/base/games/ticTacToe/v0/")
+            .put("states", new JSONArray().put("( ( cell 1 1 b ) ( control x ) )"))
+            .put("moves", new JSONArray())
+            .put("stateTimes", new JSONArray().put(now - 4000));
+        org.ggp.cloud.security.MatchSignatures.signJson(a1, kp.thePublicKey, kp.thePrivateKey);
+        assertTrue(a1.getString("matchHostSignature").startsWith("A1"));
+        assertEquals(200, postForm("auth-a1", a1.toString()).statusCode());
+
+        JSONObject tampered = new JSONObject(a1.toString());
+        tampered.put("startClock", 99);
+        assertEquals(400, postForm("auth-a1", tampered.toString()).statusCode());
+    }
+
     private HttpResponse<String> get(String path) throws Exception {
         HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl + path)).GET().build();
         return client.send(req, HttpResponse.BodyHandlers.ofString());

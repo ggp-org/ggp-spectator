@@ -10,7 +10,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Set;
 import org.ggp.base.util.crypto.BaseHashing;
-import org.ggp.base.util.crypto.SignableJSON;
+import org.ggp.cloud.security.MatchSignatures;
 import org.ggp.base.util.symbol.factory.SymbolFactory;
 import org.ggp.base.util.symbol.factory.exceptions.SymbolFormatException;
 import org.ggp.base.util.symbol.grammar.SymbolList;
@@ -250,10 +250,10 @@ public final class MatchValidation {
             }
 
             if (matchJson.has("matchHostPK")) {
-                if (!SignableJSON.isSignedJSON(matchJson)) {
+                if (!MatchSignatures.isSignedJson(matchJson)) {
                     throw new ValidationException("Match has a host-PK but is not signed.");
                 }
-                if (!SignableJSON.verifySignedJSON(matchJson)) {
+                if (!MatchSignatures.verifySignedJson(matchJson)) {
                     throw new ValidationException("Match signature does not validate.");
                 }
             } else if (matchJson.has("matchHostSignature")) {
