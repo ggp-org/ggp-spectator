@@ -159,7 +159,13 @@ public final class SpectatorServer {
             return;
         }
         String authToken = ctx.formParam("AUTH");
+        if (authToken == null) {
+            authToken = ctx.queryParam("AUTH");
+        }
         String rawData = ctx.formParam("DATA");
+        if (rawData == null) {
+            rawData = ctx.queryParam("DATA");
+        }
         SpectatorService.PublishResult result = service.publishMatch(authToken, rawData);
         if (result.statusCode() == 200) {
             ctx.status(200)

@@ -14,8 +14,8 @@ public record SpectatorConfig(
 ) {
     public static final int DEFAULT_PORT = 8080;
     public static final String DEFAULT_CANONICAL_BASE_URL = "https://matches.ggp.org";
-    public static final int DEFAULT_READ_RATE_LIMIT_PER_MIN = 180;
-    public static final int DEFAULT_WRITE_RATE_LIMIT_PER_MIN = 60;
+    public static final int DEFAULT_READ_RATE_LIMIT_PER_MIN = 1200;
+    public static final int DEFAULT_WRITE_RATE_LIMIT_PER_MIN = 600;
     public static final int DEFAULT_TRUSTED_PROXY_HOPS = 1;
     public static final long DEFAULT_MAX_BODY_BYTES = 4L * 1024L * 1024L;
 
