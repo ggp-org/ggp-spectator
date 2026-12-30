@@ -51,6 +51,12 @@ public final class SpectatorServer {
                 .result("{\"status\":\"ok\",\"service\":\"ggp-spectator\"}");
         });
 
+        app.get("/robots.txt", ctx -> {
+            applyDefaultHeaders(ctx);
+            ctx.contentType("text/plain; charset=utf-8")
+                .result("User-agent: *\nDisallow: /\n");
+        });
+
         app.get("/matches/feeds/{feedFile}", this::handleGetFeed);
         app.get("/matches/{matchKey}/feed.atom", this::handleGetMatchFeed);
         app.get("/matches/{matchKey}", this::handleGetMatch);
@@ -198,6 +204,7 @@ public final class SpectatorServer {
     private static void applyDefaultHeaders(Context ctx) {
         applyHeaders(ctx, SecurityHeaders.apiDefaults());
         applyHeaders(ctx, SecurityHeaders.publicCorsHeaders());
+        ctx.header("X-Robots-Tag", "noindex, nofollow");
     }
 
     private static void applyHeaders(Context ctx, Map<String, String> headers) {

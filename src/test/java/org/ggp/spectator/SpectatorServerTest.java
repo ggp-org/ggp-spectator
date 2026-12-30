@@ -216,6 +216,11 @@ class SpectatorServerTest {
         assertEquals(404, client.send(pingReq, HttpResponse.BodyHandlers.ofString()).statusCode());
         assertEquals(404, get("/mapreduce/").statusCode());
         assertEquals(404, get("/cron/cleanup").statusCode());
+
+        HttpResponse<String> robots = get("/robots.txt");
+        assertEquals(200, robots.statusCode());
+        assertTrue(robots.body().contains("Disallow: /"));
+        assertEquals("noindex, nofollow", robots.headers().firstValue("X-Robots-Tag").orElse(""));
     }
 
     @Test
