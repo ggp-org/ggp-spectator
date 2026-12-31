@@ -52,14 +52,66 @@ public final class DatastoreSpectatorStore implements SpectatorStore {
 
     @Override
     public void saveMatch(MatchRecord record) {
+        datastore.put(buildMatchEntity(record));
+    }
+
+    private Entity buildMatchEntity(MatchRecord record) {
         Key key = datastore.newKeyFactory().setKind(MATCH_KIND).newKey(record.matchKey());
         Instant updated = record.lastUpdated() != null ? record.lastUpdated() : Instant.now();
-        Entity entity = Entity.newBuilder(key)
-            .set("theAuthToken", record.authToken())
+        return Entity.newBuilder(key)
+            .set("theAuthToken", StringValue.newBuilder(record.authToken()).setExcludeFromIndexes(true).build())
             .set("theMatchJSON", StringValue.newBuilder(record.matchJson()).setExcludeFromIndexes(true).build())
             .set("lastUpdated", toTimestamp(updated))
             .build();
-        datastore.put(entity);
+    }
+
+    @Override
+    public <T> T runMatchTransaction(
+        String matchKey,
+        java.util.function.Function<Optional<MatchRecord>, TransactionOutcome<T>> updater
+    ) {
+        Key key = datastore.newKeyFactory().setKind(MATCH_KIND).newKey(matchKey);
+        int maxAttempts = 5;
+        for (int attempt = 1; ; attempt++) {
+            Transaction tx = datastore.newTransaction();
+            try {
+                Entity entity = tx.get(key);
+                Optional<MatchRecord> existing = Optional.empty();
+                if (entity != null) {
+                    String authToken = DatastoreClients.getStringOrDefault(entity, "theAuthToken", "");
+                    String matchJson = DatastoreClients.getStringOrDefault(entity, "theMatchJSON", "");
+                    if (!matchJson.isBlank()) {
+                        Instant lastUpdated = DatastoreClients.getInstant(entity, "lastUpdated").orElse(null);
+                        existing = Optional.of(new MatchRecord(matchKey, authToken, matchJson, lastUpdated));
+                    }
+                }
+                TransactionOutcome<T> outcome = updater.apply(existing);
+                if (outcome.toSave() != null) {
+                    tx.put(buildMatchEntity(outcome.toSave()));
+                }
+                tx.commit();
+                return outcome.result();
+            } catch (com.google.cloud.datastore.DatastoreException e) {
+                if (tx.isActive()) {
+                    tx.rollback();
+                }
+                boolean retryable = e.getCode() == 10 || e.getCode() == 4; // ABORTED or DEADLINE_EXCEEDED
+                if (retryable && attempt < maxAttempts) {
+                    try {
+                        Thread.sleep(25L * attempt);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw e;
+                    }
+                    continue;
+                }
+                throw e;
+            } finally {
+                if (tx.isActive()) {
+                    tx.rollback();
+                }
+            }
+        }
     }
 
     @Override

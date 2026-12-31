@@ -27,7 +27,7 @@ public final class MatchValidation {
         "scrambled", "gameName", "goalValues", "isPlayerHuman", "startTime", "playClock",
         "stateTimes", "gameRoleNames", "tournamentNameFromHost", "errors", "matchHostSignature",
         "startClock", "matchId", "gameMetaURL", "previewClock", "matchHostPK", "isAborted",
-        "isCompleted"
+        "isCompleted", "gameRulesheetHash"
     ));
 
     private MatchValidation() {}

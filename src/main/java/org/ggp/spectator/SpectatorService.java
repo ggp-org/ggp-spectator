@@ -66,8 +66,9 @@ public final class SpectatorService {
             return PublishResult.error(400, e.getMessage());
         }
 
+        String normalizedNewJson = newMatchJson.toString();
         String targetKey = null;
-        MatchRecord existingMatch = null;
+        boolean foundExisting = false;
         for (int attempt = 0; attempt < MAX_KEY_ATTEMPTS; attempt++) {
             String candidateKey = MatchValidation.computeMatchKey(newMatchJson, attempt);
             if (candidateKey.isEmpty()) {
@@ -78,10 +79,9 @@ public final class SpectatorService {
                 targetKey = candidateKey;
                 break;
             }
-            MatchRecord existing = found.get();
-            if (isSameMatchIdentity(existing, newMatchJson)) {
+            if (isSameMatchIdentity(found.get(), newMatchJson)) {
                 targetKey = candidateKey;
-                existingMatch = existing;
+                foundExisting = true;
                 break;
             }
         }
@@ -89,51 +89,89 @@ public final class SpectatorService {
             return PublishResult.error(400, "Unable to allocate unique match key.");
         }
 
-        Instant now = Instant.now();
-        if (existingMatch != null) {
-            if (!CryptoTokens.matches(existingMatch.authToken(), authToken)) {
-                return PublishResult.error(403, "Unauthorized auth token used to update match.");
-            }
-            try {
-                JSONObject oldMatchJson = existingMatch.parseMatchJson();
-                MatchValidation.performInternalConsistencyChecks(newMatchJson);
-                MatchValidation.performUpdateInvariantValidationChecks(oldMatchJson, newMatchJson);
-                try {
-                    MatchValidation.performUpdateForwardValidationChecks(oldMatchJson, newMatchJson);
-                } catch (MatchValidation.ValidationException mve) {
-                    // Preserve legacy behavior: discard stale/out-of-order updates gracefully.
-                    LOG.warn("Discarding stale/non-forward update for match {}: {}", targetKey, mve.getMessage());
-                    return PublishResult.ok(targetKey);
-                }
-            } catch (MatchValidation.ValidationException | JSONException e) {
-                return PublishResult.error(400, e.getMessage());
-            }
-        } else {
-            try {
-                MatchValidation.performCreationValidationChecks(newMatchJson);
-                MatchValidation.performInternalConsistencyChecks(newMatchJson);
-            } catch (MatchValidation.ValidationException e) {
-                return PublishResult.error(400, e.getMessage());
-            }
-        }
+        final String finalKey = targetKey;
+        final Instant now = Instant.now();
+        record TxDecision(PublishResult response, boolean didPersist) {}
 
-        MatchRecord saved = new MatchRecord(targetKey, authToken, newMatchJson.toString(), now);
-        store.saveMatch(saved);
+        TxDecision decision = store.runMatchTransaction(finalKey, currentOpt -> {
+            if (currentOpt.isPresent()) {
+                MatchRecord existing = currentOpt.get();
+                if (!isSameMatchIdentity(existing, newMatchJson)) {
+                    return new SpectatorStore.TransactionOutcome<>(
+                        null,
+                        new TxDecision(PublishResult.error(409, "Match key collision detected; retry publish."), false)
+                    );
+                }
+                if (!CryptoTokens.matches(existing.authToken(), authToken)) {
+                    return new SpectatorStore.TransactionOutcome<>(
+                        null,
+                        new TxDecision(PublishResult.error(403, "Unauthorized auth token used to update match."), false)
+                    );
+                }
+                // Identical republish: preserve 200 response without duplicating feed entries or Pub/Sub events.
+                if (normalizedNewJson.equals(existing.matchJson())) {
+                    return new SpectatorStore.TransactionOutcome<>(
+                        null,
+                        new TxDecision(PublishResult.ok(finalKey), false)
+                    );
+                }
+                try {
+                    JSONObject oldMatchJson = existing.parseMatchJson();
+                    MatchValidation.performInternalConsistencyChecks(newMatchJson);
+                    MatchValidation.performUpdateInvariantValidationChecks(oldMatchJson, newMatchJson);
+                    try {
+                        MatchValidation.performUpdateForwardValidationChecks(oldMatchJson, newMatchJson);
+                    } catch (MatchValidation.ValidationException mve) {
+                        // Preserve legacy behavior: discard stale/out-of-order updates gracefully.
+                        LOG.warn("Discarding stale/non-forward update for match {}: {}", finalKey, mve.getMessage());
+                        return new SpectatorStore.TransactionOutcome<>(
+                            null,
+                            new TxDecision(PublishResult.ok(finalKey), false)
+                        );
+                    }
+                } catch (MatchValidation.ValidationException | JSONException e) {
+                    return new SpectatorStore.TransactionOutcome<>(
+                        null,
+                        new TxDecision(PublishResult.error(400, e.getMessage()), false)
+                    );
+                }
+            } else {
+                try {
+                    MatchValidation.performCreationValidationChecks(newMatchJson);
+                    MatchValidation.performInternalConsistencyChecks(newMatchJson);
+                } catch (MatchValidation.ValidationException e) {
+                    return new SpectatorStore.TransactionOutcome<>(
+                        null,
+                        new TxDecision(PublishResult.error(400, e.getMessage()), false)
+                    );
+                }
+            }
+
+            MatchRecord saved = new MatchRecord(finalKey, authToken, normalizedNewJson, now);
+            return new SpectatorStore.TransactionOutcome<>(
+                saved,
+                new TxDecision(PublishResult.ok(finalKey), true)
+            );
+        });
+
+        if (!decision.didPersist()) {
+            return decision.response();
+        }
 
         boolean isCompleted = newMatchJson.optBoolean("isCompleted", false);
         try {
-            store.appendFeedEntry("updatedFeed", targetKey, now);
+            store.appendFeedEntry("updatedFeed", finalKey, now);
             if (isCompleted) {
-                store.appendFeedEntry("completedFeed", targetKey, now);
+                store.appendFeedEntry("completedFeed", finalKey, now);
             }
         } catch (Exception e) {
-            LOG.warn("Failed to update AtomKeyFeed for match {}: {}", targetKey, e.getMessage());
+            LOG.warn("Failed to update AtomKeyFeed for match {}: {}", finalKey, e.getMessage());
         }
 
-        String canonicalMatchUrl = canonicalBaseUrl + "/matches/" + targetKey + "/";
-        publisherHook.publishMatchEvent(canonicalMatchUrl, targetKey, isCompleted);
+        String canonicalMatchUrl = canonicalBaseUrl + "/matches/" + finalKey + "/";
+        publisherHook.publishMatchEvent(canonicalMatchUrl, finalKey, isCompleted);
 
-        return PublishResult.ok(targetKey);
+        return decision.response();
     }
 
     private static boolean isSameMatchIdentity(MatchRecord existing, JSONObject incoming) {
