@@ -6,6 +6,7 @@ import external.JSON.JSONObject;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import org.ggp.cloud.web.XmlEscaper;
 
 /**
  * Immutable representation of a Datastore {@code MatchData} entity.
@@ -14,18 +15,30 @@ public record MatchRecord(
     String matchKey,
     String authToken,
     String matchJson,
-    Instant lastUpdated
+    Instant lastUpdated,
+    boolean completed
 ) {
     private static final DateTimeFormatter ATOM_DATE_FORMATTER =
         DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss'Z'").withZone(ZoneOffset.UTC);
+
+    public MatchRecord(String matchKey, String authToken, String matchJson, Instant lastUpdated) {
+        this(matchKey, authToken, matchJson, lastUpdated, parseIsCompleted(matchJson));
+    }
 
     public JSONObject parseMatchJson() throws JSONException {
         return new JSONObject(matchJson);
     }
 
     public boolean isCompleted() {
+        return completed;
+    }
+
+    static boolean parseIsCompleted(String matchJson) {
+        if (matchJson == null || matchJson.isBlank()) {
+            return false;
+        }
         try {
-            JSONObject obj = parseMatchJson();
+            JSONObject obj = new JSONObject(matchJson);
             return obj.has("isCompleted") && obj.getBoolean("isCompleted");
         } catch (JSONException e) {
             return false;
@@ -46,8 +59,8 @@ public record MatchRecord(
                 return null;
             }
 
-            String safeKey = escapeXml(matchKey);
-            String baseUrl = escapeXml(canonicalBaseUrl);
+            String safeKey = XmlEscaper.escape(matchKey);
+            String baseUrl = XmlEscaper.escape(canonicalBaseUrl);
             String matchUrl = baseUrl + "/matches/" + safeKey + "/";
             String selfUrl = matchUrl + "feed.atom";
             String atomId = "tag:matches.ggp.org,2010-01-01:/matches/" + safeKey + "/";
@@ -86,21 +99,6 @@ public record MatchRecord(
     }
 
     public static String escapeXml(String raw) {
-        if (raw == null) {
-            return "";
-        }
-        StringBuilder out = new StringBuilder(raw.length());
-        for (int i = 0; i < raw.length(); i++) {
-            char c = raw.charAt(i);
-            switch (c) {
-                case '&' -> out.append("&amp;");
-                case '<' -> out.append("&lt;");
-                case '>' -> out.append("&gt;");
-                case '"' -> out.append("&quot;");
-                case '\'' -> out.append("&apos;");
-                default -> out.append(c);
-            }
-        }
-        return out.toString();
+        return XmlEscaper.escape(raw);
     }
 }

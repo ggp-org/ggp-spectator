@@ -13,7 +13,10 @@ import com.google.cloud.datastore.Value;
 import com.google.cloud.datastore.ValueType;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.ggp.cloud.datastore.DatastoreClients;
 
@@ -24,6 +27,9 @@ import org.ggp.cloud.datastore.DatastoreClients;
 public final class DatastoreSpectatorStore implements SpectatorStore {
     public static final String MATCH_KIND = "MatchData";
     public static final String FEED_KIND = "AtomKeyFeed";
+    static final String UPDATED_FEED_KEY = "updatedFeed";
+    static final int UPDATED_FEED_SHARDS = 8;
+    private static final int MAX_TX_ATTEMPTS = 5;
 
     private final Datastore datastore;
 
@@ -38,6 +44,15 @@ public final class DatastoreSpectatorStore implements SpectatorStore {
         }
         Key key = datastore.newKeyFactory().setKind(MATCH_KIND).newKey(matchKey);
         Entity entity = datastore.get(key);
+        return fromMatchEntity(matchKey, entity);
+    }
+
+    @Override
+    public void saveMatch(MatchRecord record) {
+        datastore.put(buildMatchEntity(record));
+    }
+
+    static Optional<MatchRecord> fromMatchEntity(String matchKey, Entity entity) {
         if (entity == null) {
             return Optional.empty();
         }
@@ -47,12 +62,10 @@ public final class DatastoreSpectatorStore implements SpectatorStore {
             return Optional.empty();
         }
         Instant lastUpdated = DatastoreClients.getInstant(entity, "lastUpdated").orElse(null);
-        return Optional.of(new MatchRecord(matchKey, authToken, matchJson, lastUpdated));
-    }
-
-    @Override
-    public void saveMatch(MatchRecord record) {
-        datastore.put(buildMatchEntity(record));
+        boolean completed = entity.contains("isCompleted") && !entity.isNull("isCompleted")
+            ? DatastoreClients.getBooleanOrDefault(entity, "isCompleted", false)
+            : MatchRecord.parseIsCompleted(matchJson);
+        return Optional.of(new MatchRecord(matchKey, authToken, matchJson, lastUpdated, completed));
     }
 
     private Entity buildMatchEntity(MatchRecord record) {
@@ -61,6 +74,7 @@ public final class DatastoreSpectatorStore implements SpectatorStore {
         return Entity.newBuilder(key)
             .set("theAuthToken", StringValue.newBuilder(record.authToken()).setExcludeFromIndexes(true).build())
             .set("theMatchJSON", StringValue.newBuilder(record.matchJson()).setExcludeFromIndexes(true).build())
+            .set("isCompleted", com.google.cloud.datastore.BooleanValue.newBuilder(record.isCompleted()).setExcludeFromIndexes(true).build())
             .set("lastUpdated", toTimestamp(updated))
             .build();
     }
@@ -71,20 +85,11 @@ public final class DatastoreSpectatorStore implements SpectatorStore {
         java.util.function.Function<Optional<MatchRecord>, TransactionOutcome<T>> updater
     ) {
         Key key = datastore.newKeyFactory().setKind(MATCH_KIND).newKey(matchKey);
-        int maxAttempts = 5;
         for (int attempt = 1; ; attempt++) {
             Transaction tx = datastore.newTransaction();
             try {
                 Entity entity = tx.get(key);
-                Optional<MatchRecord> existing = Optional.empty();
-                if (entity != null) {
-                    String authToken = DatastoreClients.getStringOrDefault(entity, "theAuthToken", "");
-                    String matchJson = DatastoreClients.getStringOrDefault(entity, "theMatchJSON", "");
-                    if (!matchJson.isBlank()) {
-                        Instant lastUpdated = DatastoreClients.getInstant(entity, "lastUpdated").orElse(null);
-                        existing = Optional.of(new MatchRecord(matchKey, authToken, matchJson, lastUpdated));
-                    }
-                }
+                Optional<MatchRecord> existing = fromMatchEntity(matchKey, entity);
                 TransactionOutcome<T> outcome = updater.apply(existing);
                 if (outcome.toSave() != null) {
                     tx.put(buildMatchEntity(outcome.toSave()));
@@ -96,7 +101,7 @@ public final class DatastoreSpectatorStore implements SpectatorStore {
                     tx.rollback();
                 }
                 boolean retryable = e.getCode() == 10 || e.getCode() == 4; // ABORTED or DEADLINE_EXCEEDED
-                if (retryable && attempt < maxAttempts) {
+                if (retryable && attempt < MAX_TX_ATTEMPTS) {
                     try {
                         Thread.sleep(25L * attempt);
                     } catch (InterruptedException ie) {
@@ -114,10 +119,33 @@ public final class DatastoreSpectatorStore implements SpectatorStore {
         }
     }
 
+    static String shardFeedKey(String feedKey, String matchKey) {
+        if (UPDATED_FEED_KEY.equals(feedKey)) {
+            int shard = Math.floorMod((matchKey == null ? "" : matchKey).hashCode(), UPDATED_FEED_SHARDS);
+            return UPDATED_FEED_KEY + "#" + shard;
+        }
+        return feedKey;
+    }
+
     @Override
     public Optional<FeedRecord> getFeed(String feedKey) {
         if (feedKey == null || feedKey.isBlank()) {
             return Optional.empty();
+        }
+        if (UPDATED_FEED_KEY.equals(feedKey)) {
+            Key[] keys = new Key[1 + UPDATED_FEED_SHARDS];
+            keys[0] = datastore.newKeyFactory().setKind(FEED_KIND).newKey(UPDATED_FEED_KEY);
+            for (int i = 0; i < UPDATED_FEED_SHARDS; i++) {
+                keys[1 + i] = datastore.newKeyFactory().setKind(FEED_KIND).newKey(UPDATED_FEED_KEY + "#" + i);
+            }
+            List<Entity> fetched = datastore.fetch(keys);
+            List<FeedRecord> records = new ArrayList<>();
+            for (Entity entity : fetched) {
+                if (entity != null && entity.getKey().hasName()) {
+                    records.add(fromFeedEntity(entity.getKey().getName(), entity));
+                }
+            }
+            return mergeFeeds(UPDATED_FEED_KEY, records);
         }
         Key key = datastore.newKeyFactory().setKind(FEED_KIND).newKey(feedKey);
         Entity entity = datastore.get(key);
@@ -127,22 +155,74 @@ public final class DatastoreSpectatorStore implements SpectatorStore {
         return Optional.of(fromFeedEntity(feedKey, entity));
     }
 
+    static Optional<FeedRecord> mergeFeeds(String feedKey, List<FeedRecord> shards) {
+        if (shards == null || shards.isEmpty()) {
+            return Optional.empty();
+        }
+        Map<String, FeedRecord.FeedEntry> latestByMatch = new LinkedHashMap<>();
+        Instant maxUpdated = Instant.EPOCH;
+        long totalCount = 0L;
+        for (FeedRecord shard : shards) {
+            if (shard == null) {
+                continue;
+            }
+            totalCount += shard.count();
+            if (shard.lastUpdated() != null && shard.lastUpdated().isAfter(maxUpdated)) {
+                maxUpdated = shard.lastUpdated();
+            }
+            for (FeedRecord.FeedEntry entry : shard.entries()) {
+                FeedRecord.FeedEntry prev = latestByMatch.get(entry.matchKey());
+                if (prev == null
+                    || entry.timestamp().isAfter(prev.timestamp())
+                    || (entry.timestamp().equals(prev.timestamp()) && entry.index() > prev.index())) {
+                    latestByMatch.put(entry.matchKey(), entry);
+                }
+            }
+        }
+        List<FeedRecord.FeedEntry> merged = new ArrayList<>(latestByMatch.values());
+        merged.sort(Comparator.comparing(FeedRecord.FeedEntry::timestamp)
+            .thenComparingLong(FeedRecord.FeedEntry::index));
+        if (merged.size() > FeedRecord.MAX_ENTRIES) {
+            merged = new ArrayList<>(merged.subList(merged.size() - FeedRecord.MAX_ENTRIES, merged.size()));
+        }
+        return Optional.of(new FeedRecord(feedKey, merged, maxUpdated, totalCount));
+    }
+
     @Override
     public void appendFeedEntry(String feedKey, String matchKey, Instant now) {
-        Key key = datastore.newKeyFactory().setKind(FEED_KIND).newKey(feedKey);
+        String targetKey = shardFeedKey(feedKey, matchKey);
+        Key key = datastore.newKeyFactory().setKind(FEED_KIND).newKey(targetKey);
         Instant effectiveNow = now != null ? now : Instant.now();
-        Transaction tx = datastore.newTransaction();
-        try {
-            Entity existing = tx.get(key);
-            FeedRecord current = existing != null
-                ? fromFeedEntity(feedKey, existing)
-                : new FeedRecord(feedKey, List.of(), effectiveNow, 0L);
-            FeedRecord updated = current.withAppended(matchKey, effectiveNow);
-            tx.put(toFeedEntity(key, updated));
-            tx.commit();
-        } finally {
-            if (tx.isActive()) {
-                tx.rollback();
+        for (int attempt = 1; ; attempt++) {
+            Transaction tx = datastore.newTransaction();
+            try {
+                Entity existing = tx.get(key);
+                FeedRecord current = existing != null
+                    ? fromFeedEntity(targetKey, existing)
+                    : new FeedRecord(targetKey, List.of(), effectiveNow, 0L);
+                FeedRecord updated = current.withAppended(matchKey, effectiveNow);
+                tx.put(toFeedEntity(key, updated));
+                tx.commit();
+                return;
+            } catch (com.google.cloud.datastore.DatastoreException e) {
+                if (tx.isActive()) {
+                    tx.rollback();
+                }
+                boolean retryable = e.getCode() == 10 || e.getCode() == 4;
+                if (retryable && attempt < MAX_TX_ATTEMPTS) {
+                    try {
+                        Thread.sleep(25L * attempt);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw e;
+                    }
+                    continue;
+                }
+                throw e;
+            } finally {
+                if (tx.isActive()) {
+                    tx.rollback();
+                }
             }
         }
     }

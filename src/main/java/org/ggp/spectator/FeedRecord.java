@@ -6,6 +6,7 @@ import external.JSON.JSONObject;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import org.ggp.cloud.web.XmlEscaper;
 
 /**
  * Immutable representation of a Datastore {@code AtomKeyFeed} entity.
@@ -36,8 +37,8 @@ public record FeedRecord(
     }
 
     public String toAtomFeed(String canonicalBaseUrl) {
-        String safeFeedKey = MatchRecord.escapeXml(feedKey);
-        String baseUrl = MatchRecord.escapeXml(canonicalBaseUrl);
+        String safeFeedKey = XmlEscaper.escape(feedKey);
+        String baseUrl = XmlEscaper.escape(canonicalBaseUrl);
         String selfUrl = baseUrl + "/matches/feeds/" + safeFeedKey + ".atom";
         String atomId = "tag:matches.ggp.org,2010-01-01:/matches/feeds/" + safeFeedKey + ".atom";
 
@@ -52,7 +53,7 @@ public record FeedRecord(
 
         for (int i = entries.size() - 1; i >= 0; i--) {
             FeedEntry entry = entries.get(i);
-            String safeMatchKey = MatchRecord.escapeXml(entry.matchKey());
+            String safeMatchKey = XmlEscaper.escape(entry.matchKey());
             String entryTime = MatchRecord.formatAtomDate(entry.timestamp());
             String entryId = atomId + "/" + entry.index();
             b.append("   <entry>\n");
